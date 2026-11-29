@@ -95,6 +95,66 @@ class WebFlowTest(unittest.TestCase):
         )
         self.assertIn("每次照光须为正整数秒", resp.get_data(as_text=True))
 
+    def test_region_cache_reuse_across_config_posts(self):
+        # 改一个区的目标，只有该区重新求解，其余区复用上轮结果。
+        from app.app import _region_cache
+
+        _region_cache.clear()
+        data = {"rows": "2", "cols": "2"}
+        for i, t in enumerate([3, 3, 2, 0]):
+            data[f"target_{i}"] = str(t)
+        data["mask_0"] = ["A1", "A2"]
+        data["mask_1"] = ["B1"]
+        # 不跟随重定向，直接观察本次 POST 触发的那一轮求解统计。
+        self.client.post("/config", data=data)
+        # {A1,A2}、{B1}、{B2}（无遮片各自成区）三区全部新解。
+        self.assertEqual(
+            _region_cache.last_round, {"regions": 3, "solved": 3, "reused": 0}
+        )
+
+        data["target_2"] = "5"  # 只改 B1 的目标
+        self.client.post("/config", data=data)
+        self.assertEqual(
+            _region_cache.last_round, {"regions": 3, "solved": 1, "reused": 2}
+        )
+
+        # 页面上能看到分区与复用统计。
+        resp = self.client.get("/")
+        body = resp.get_data(as_text=True)
+        self.assertIn("按当前遮片分为 3 个区", body)
+        self.assertIn("复用", body)
+
+    def test_region_cache_merge_then_split_via_config(self):
+        # 加一块跨区遮片使两区合并，撤掉后拆开，拆回的区全部命中缓存。
+        from app.app import _region_cache
+
+        _region_cache.clear()
+        data = {"rows": "2", "cols": "2"}
+        for i, t in enumerate([3, 3, 2, 0]):
+            data[f"target_{i}"] = str(t)
+        data["mask_0"] = ["A1", "A2"]
+        data["mask_1"] = ["B1"]
+        self.client.post("/config", data=data)
+        self.assertEqual(_region_cache.last_round["solved"], 3)
+
+        # 遮片3 跨接 A2、B1：{A1,A2} 与 {B1} 合并为一区，按新分区求解。
+        data["mask_2"] = ["A2", "B1"]
+        self.client.post("/config", data=data)
+        self.assertEqual(
+            _region_cache.last_round, {"regions": 2, "solved": 1, "reused": 1}
+        )
+
+        # 撤掉遮片3：拆回三区，指纹与首轮一致，零求解全部复用。
+        data["mask_2"] = []
+        self.client.post("/config", data=data)
+        self.assertEqual(
+            _region_cache.last_round, {"regions": 3, "solved": 0, "reused": 3}
+        )
+        # 补照单内容仍与整张求解一致：遮片1 照3秒、遮片2 照2秒。
+        resp = self.client.get("/")
+        body = resp.get_data(as_text=True)
+        self.assertIn("最少 2 次照光", body)
+
 
 if __name__ == "__main__":
     unittest.main()

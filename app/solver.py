@@ -9,6 +9,9 @@
   使每格最终曝光恰好等于目标。同一遮片在最优方案里只需使用一次
   （两次 s1,s2 可合并为 s1+s2 且步数更少），因此对遮片子集按子集
   大小枚举，对每个子集用带回溯的整数可行性检查，首个可行子集即最优。
+
+`plan_for_remaining` 是抽出的核心搜索，供整张求解与按区增量求解
+（见 incremental.py）共用，保证两种路径走同一套枚举与回溯顺序。
 """
 
 from itertools import combinations
@@ -18,55 +21,19 @@ MAX_MASK = 8
 MAX_TARGET = 12
 
 
-def solve(targets, masks, applied):
-    """计算最少次数的补照单。
+def plan_for_remaining(remaining, usable):
+    """在给定剩余量与候选遮片上求最少照光方案。
 
     参数:
-        targets: 长度 n 的列表，每格目标秒数（整数 0..12）。
-        masks:   长度 m(<=8) 的列表，每项为该遮片露出格子的索引集合/列表。
-        applied: 已实照记录列表，每项为 (mask_index, seconds)。
+        remaining: 每格还差秒数列表（调用方可把不相关的格子置 0，
+                   只让本搜索关注需要的格子）。
+        usable:    [(mask_idx, cover_frozenset)] 形式的非空遮片列表，
+                   按遮片编号升序。
 
-    返回 dict:
-        feasible:      是否存在恰好达标的方案
-        steps:         可行时为 [{mask, seconds}]，按遮片编号排序；不可行为 []
-        remaining:     每格剩余需补秒数（可能为负）
-        overexposed:   已超过目标的格子索引列表
-        reason:        不可行时的中文原因
+    返回 {mask_idx: seconds}（可能含 0 秒项，表示该遮片在最优子集里
+    被跳过）或 None（无解）。枚举顺序固定：按子集大小从小到大、
+    同大小按遮片编号字典序，首个可行子集内再做回溯搜索。
     """
-    n = len(targets)
-    remaining = list(targets)
-    for mask_idx, seconds in applied:
-        if not (0 <= mask_idx < len(masks)):
-            raise ValueError(f"实照记录引用了不存在的遮片 {mask_idx}")
-        for cell in masks[mask_idx]:
-            remaining[cell] -= seconds
-
-    overexposed = [i for i, r in enumerate(remaining) if r < 0]
-    if overexposed:
-        return {
-            "feasible": False,
-            "steps": [],
-            "remaining": remaining,
-            "overexposed": overexposed,
-            "reason": "已有格子实照秒数超过目标，不可能恰好达标。",
-        }
-
-    # 全部达标：无需补照。
-    if all(r == 0 for r in remaining):
-        return {
-            "feasible": True,
-            "steps": [],
-            "remaining": remaining,
-            "overexposed": [],
-            "reason": "",
-        }
-
-    # 空遮片对任何格子无贡献，不参与方案。
-    usable = [
-        (j, frozenset(masks[j]))
-        for j in range(len(masks))
-        if masks[j]
-    ]
 
     def feasible_subset(subset):
         """subset 为 (mask_idx, cover_set) 列表。
@@ -127,18 +94,74 @@ def solve(targets, masks, applied):
         for subset in combinations(usable, k):
             assignment = feasible_subset(list(subset))
             if assignment is not None:
-                steps = [
-                    {"mask": idx, "seconds": secs}
-                    for idx, secs in sorted(assignment.items())
-                    if secs > 0
-                ]
-                return {
-                    "feasible": True,
-                    "steps": steps,
-                    "remaining": remaining,
-                    "overexposed": [],
-                    "reason": "",
-                }
+                return assignment
+    return None
+
+
+def solve(targets, masks, applied):
+    """计算最少次数的补照单。
+
+    参数:
+        targets: 长度 n 的列表，每格目标秒数（整数 0..12）。
+        masks:   长度 m(<=8) 的列表，每项为该遮片露出格子的索引集合/列表。
+        applied: 已实照记录列表，每项为 (mask_index, seconds)。
+
+    返回 dict:
+        feasible:      是否存在恰好达标的方案
+        steps:         可行时为 [{mask, seconds}]，按遮片编号排序；不可行为 []
+        remaining:     每格剩余需补秒数（可能为负）
+        overexposed:   已超过目标的格子索引列表
+        reason:        不可行时的中文原因
+    """
+    n = len(targets)
+    remaining = list(targets)
+    for mask_idx, seconds in applied:
+        if not (0 <= mask_idx < len(masks)):
+            raise ValueError(f"实照记录引用了不存在的遮片 {mask_idx}")
+        for cell in masks[mask_idx]:
+            remaining[cell] -= seconds
+
+    overexposed = [i for i, r in enumerate(remaining) if r < 0]
+    if overexposed:
+        return {
+            "feasible": False,
+            "steps": [],
+            "remaining": remaining,
+            "overexposed": overexposed,
+            "reason": "已有格子实照秒数超过目标，不可能恰好达标。",
+        }
+
+    # 全部达标：无需补照。
+    if all(r == 0 for r in remaining):
+        return {
+            "feasible": True,
+            "steps": [],
+            "remaining": remaining,
+            "overexposed": [],
+            "reason": "",
+        }
+
+    # 空遮片对任何格子无贡献，不参与方案。
+    usable = [
+        (j, frozenset(masks[j]))
+        for j in range(len(masks))
+        if masks[j]
+    ]
+
+    assignment = plan_for_remaining(remaining, usable)
+    if assignment is not None:
+        steps = [
+            {"mask": idx, "seconds": secs}
+            for idx, secs in sorted(assignment.items())
+            if secs > 0
+        ]
+        return {
+            "feasible": True,
+            "steps": steps,
+            "remaining": remaining,
+            "overexposed": [],
+            "reason": "",
+        }
 
     return {
         "feasible": False,

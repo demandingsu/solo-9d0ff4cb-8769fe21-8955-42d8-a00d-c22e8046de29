@@ -2,7 +2,9 @@
 
 暗房放大相纸时，根据每格目标曝光秒数和若干遮片各自露出的格子，
 计算**照光次数最少**、让每格**恰好达标**的补照单；操作者按实际
-遮片与秒数登记后，网页自动重算补照单。
+遮片与秒数登记后，网页自动重算补照单。求解按遮片连通性**分区
+增量**进行：改一处只重算受影响的区，未变的区沿用上轮结果，
+合并出的补照单与整张求解完全一致。
 
 ## 规则
 
@@ -14,6 +16,22 @@
   提示无解、撤下旧补照单，但完整保留实照记录；
 - 已超过目标的格子用红色卡片和“超目标”标签标出。
 
+## 分区增量求解（`app/incremental.py`）
+
+- **划区**：同一块遮片露出的格子归在一区，经多块遮片传递连起来的
+  也算一区；任何遮片都照不到的格子各自成区；
+- **复用**：每区以「遮片编号及各自露格、露格、各格还差秒数」为指纹
+  缓存求解结果。改目标、改遮片、登记或撤销实照后，指纹不变的区
+  直接沿用上轮结果，只有变化的区重新求解；
+- **合区/拆区**：一块遮片把两区连成一区、或改掉遮片使一区拆开，
+  都按新分区求解；拆回的区若与历史某轮指纹一致仍可命中缓存；
+- **无解**：任一区无解就撤下整张补照单，但本轮各区结果仍留在
+  缓存里供下次复用；
+- **一致**：区与区之间不共享遮片，逐区求解与整张求解共用同一套
+  枚举与回溯（`solver.plan_for_remaining`），所以有解时补照单上的
+  遮片、秒数和顺序与原先整张求解完全一致（有随机对照测试验证）；
+- 页面补照单卡片底部会显示本轮分区数、新求解区数与复用区数。
+
 ## 用 Docker Compose 启动
 
 ```bash
@@ -21,7 +39,8 @@ docker compose up --build
 ```
 
 浏览器打开 <http://localhost:8000>。状态保存在命名卷
-`darkroom-data`（容器内 `/data/state.json`），重启不丢数据。
+`darkroom-data`（容器内 `/data/state.json`），重启不丢数据；
+区结果缓存是进程内存，重启后首轮会重新求解一次，不影响正确性。
 
 停止：
 
@@ -55,6 +74,9 @@ python app/app.py          # 默认 0.0.0.0:8000
 # 求解器测试（仅标准库）
 python3 -m unittest discover -s tests -p 'test_solver.py' -v
 
+# 分区增量求解测试：分区规则、缓存复用、合区拆区、与整张求解的随机对照
+python3 -m unittest discover -s tests -p 'test_incremental.py' -v
+
 # 路由层测试（需 Flask）
 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_app.py' -v
 ```
@@ -63,11 +85,12 @@ PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_app.py' -v
 
 ```
 app/
-  app.py        # Flask 路由、状态持久化、输入校验
-  solver.py     # 最少照光次数求解器（纯标准库）
+  app.py         # Flask 路由、状态持久化、输入校验
+  solver.py      # 最少照光次数求解器（纯标准库）
+  incremental.py # 按遮片连通分区 + 逐区缓存的增量求解
   templates/
-    index.html  # 单页界面
-tests/          # unittest 用例
+    index.html   # 单页界面
+tests/           # unittest 用例
 Dockerfile
 docker-compose.yml
 requirements.txt

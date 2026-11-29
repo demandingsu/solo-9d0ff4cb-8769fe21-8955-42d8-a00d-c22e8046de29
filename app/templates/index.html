@@ -146,6 +146,7 @@
     .inline-form { display: inline; }
     .log-form { display: flex; gap: 12px; align-items: end; flex-wrap: wrap; }
     .empty { color: var(--muted); font-size: 13px; font-style: italic; }
+    .cache-note { font-size: 12px; color: var(--muted); margin: 10px 0 0; }
     .reason { font-weight: 700; }
     code { background: #f0ead9; padding: 1px 5px; border-radius: 4px; }
   </style>
@@ -196,6 +197,8 @@
           </p>
         {% endif %}
       {% endif %}
+      <p class="cache-note">按当前遮片分为 {{ cache_stats.regions }} 个区 ·
+        累计新求解 {{ cache_totals.solved }} 区次、复用 {{ cache_totals.reused }} 区次。</p>
     </div>
   </section>
 

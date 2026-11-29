@@ -3,11 +3,15 @@
 功能：
 - 配置至多 4x4 格相纸，每格目标 0..12 秒；
 - 定义至多 8 块遮片各自露出的格子；
-- 调用 solver 给出照光次数最少、各格恰好达标的补照单；
+- 按遮片连通性把格子分区，逐区缓存求解结果：改目标、改遮片、
+  登记或撤销实照后，只有受影响的区重新求解，未变的区沿用上轮
+  结果，合并后的补照单与整张求解完全一致；
 - 登记操作者实际使用的遮片与整秒数，据此重算补照单；
-- 无解时撤下旧单并提示，实照记录始终保留；
+- 任一区无解时撤下旧单并提示，实照记录始终保留，本轮各区结果
+  仍留在缓存里供下次复用；
 - 已超过目标的格子醒目标出。
-状态以 JSON 持久化，默认写到环境变量 STATE_FILE 指定的文件。
+状态以 JSON 持久化，默认写到环境变量 STATE_FILE 指定的文件；
+区结果缓存保存在进程内存中（见 incremental.RegionCache）。
 """
 
 import json
@@ -25,9 +29,11 @@ from flask import (
 )
 
 try:  # 兼容 `python app/app.py` 与 `flask --app app.app` 两种启动方式。
-    from solver import MAX_GRID, MAX_MASK, MAX_TARGET, solve
+    from incremental import RegionCache
+    from solver import MAX_GRID, MAX_MASK, MAX_TARGET
 except ModuleNotFoundError:  # pragma: no cover - 仅包式启动时走此分支
-    from app.solver import MAX_GRID, MAX_MASK, MAX_TARGET, solve
+    from app.incremental import RegionCache
+    from app.solver import MAX_GRID, MAX_MASK, MAX_TARGET
 
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = Path(
@@ -37,6 +43,7 @@ STATE_FILE = Path(
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "darkroom-dev-secret")
 _lock = threading.Lock()
+_region_cache = RegionCache()  # 进程内逐区求解缓存，跨请求复用。
 
 CELL_LETTERS = "ABCDEFGHIJKLMNOP"
 
@@ -139,8 +146,7 @@ def build_view(state):
         for cover in state["masks"]
     ]
     applied = [(entry["mask"], entry["seconds"]) for entry in state["logs"]]
-    result = solve(state["targets"], masks_idx, applied)
-
+    result = _region_cache.solve(state["targets"], masks_idx, applied)
     received = [0] * len(ids)
     for mask_idx, seconds in applied:
         for cell in masks_idx[mask_idx]:
@@ -164,10 +170,21 @@ def build_view(state):
         "cells": cells,
         "mask_sets": mask_sets,
         "result": result,
+        "cache_stats": _region_cache.last_round,
+        "cache_totals": {
+            "solved": _region_cache.solved_total,
+            "reused": _region_cache.reused_total,
+        },
         "max_mask": MAX_MASK,
         "max_target": MAX_TARGET,
         "max_grid": MAX_GRID,
     }
+
+
+def _reuse_note():
+    """本轮分区求解情况，附在操作后的提示里。"""
+    s = _region_cache.last_round
+    return f"（{s['regions']} 区中新解 {s['solved']}、复用 {s['reused']}）"
 
 
 @app.route("/", methods=["GET"])
@@ -229,13 +246,17 @@ def update_config():
         if result["feasible"]:
             if result["steps"]:
                 flash(
-                    f"设置已更新，补照单已重算：还需照 {len(result['steps'])} 次。",
+                    f"设置已更新，补照单已重算：还需照 {len(result['steps'])} 次"
+                    f"{_reuse_note()}。",
                     "success",
                 )
             else:
-                flash("设置已更新：各格已达标，无需补照。", "success")
+                flash(f"设置已更新：各格已达标，无需补照{_reuse_note()}。", "success")
         else:
-            flash("设置已更新，但当前状况无解，旧补照单已撤下。", "error")
+            flash(
+                f"设置已更新，但当前状况无解，旧补照单已撤下{_reuse_note()}。",
+                "error",
+            )
     return redirect(url_for("index"))
 
 
@@ -271,18 +292,19 @@ def add_log():
             if result["steps"]:
                 flash(
                     f"已登记：遮片 {mask_idx + 1} 照 {seconds} 秒；"
-                    f"更新后的补照单还需 {len(result['steps'])} 次。",
+                    f"更新后的补照单还需 {len(result['steps'])} 次{_reuse_note()}。",
                     "success",
                 )
             else:
                 flash(
-                    f"已登记：遮片 {mask_idx + 1} 照 {seconds} 秒；各格恰好达标。",
+                    f"已登记：遮片 {mask_idx + 1} 照 {seconds} 秒；各格恰好达标"
+                    f"{_reuse_note()}。",
                     "success",
                 )
         else:
             flash(
                 f"已登记：遮片 {mask_idx + 1} 照 {seconds} 秒。"
-                "此后无法恰好达标，已撤下旧补照单，实照记录保留。",
+                f"此后无法恰好达标，已撤下旧补照单，实照记录保留{_reuse_note()}。",
                 "error",
             )
     return redirect(url_for("index"))
@@ -301,9 +323,12 @@ def delete_log(log_id):
             view = build_view(state)
             result = view["result"]
             if result["feasible"]:
-                flash(f"已撤销记录 #{log_id}，补照单已重算。", "success")
+                flash(f"已撤销记录 #{log_id}，补照单已重算{_reuse_note()}。", "success")
             else:
-                flash(f"已撤销记录 #{log_id}，但当前状况仍然无解。", "error")
+                flash(
+                    f"已撤销记录 #{log_id}，但当前状况仍然无解{_reuse_note()}。",
+                    "error",
+                )
     return redirect(url_for("index"))
 
 
